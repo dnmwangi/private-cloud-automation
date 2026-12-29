@@ -1,0 +1,93 @@
+# vmware-delete-vm.yml
+#
+# PERMANENTLY deletes a VM and its disks from vCenter, powering it off first
+# if needed. Launched by VectorSync when a Deletion request for a Virtual
+# Machine is approved. VectorSync keeps the VM listed until this succeeds.
+#
+# The AWX Job Template supplies:
+#   Credential:        a "VMware vCenter" credential, as for vmware-create-vm.yml
+#   Variables:         vcenter_folder, the same one VMs are created in
+#                      (and vcenter_port if it isn't 443)
+#   Prompt on launch:  Variables must be ticked, or AWX drops the values
+#                      VectorSync sends (resource_type, resource_name)
+#   Notifications:     the VectorSync webhook, on success and on failure
+#
+# VectorSync identifies the VM by name only, so this deletes nothing unless
+# exactly one VM in vcenter_folder (or a folder inside it) has that name.
+# It never looks outside that folder. Finding no VM is a failure, not a
+# success: it could equally mean the wrong folder or the wrong vCenter.
+
+- name: Delete a VM from vCenter
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Check the required variables were supplied
+      ansible.builtin.assert:
+        that:
+          - resource_type | default('') == 'Virtual Machine'
+          - resource_name | default('') | string | trim | length > 0
+          - vcenter_folder | default('') | trim | length > 0
+        fail_msg: >-
+          Needs resource_type "Virtual Machine", resource_name and
+          vcenter_folder. Is Prompt on launch ticked for Variables?
+        quiet: true
+
+    # Lists the folder and compares names here, because given a vm_name this
+    # module returns only the first match and would hide duplicates.
+    - name: List the VMs in the folder
+      community.vmware.vmware_vm_info:
+        port: "{{ vcenter_port | default(443) | int }}"
+        folder: "{{ vcenter_folder }}"
+        vm_type: vm
+        show_cluster: false
+        show_datastore: false
+        show_mac_address: false
+        show_net: false
+        show_resource_pool: false
+      register: folder_vms
+
+    - name: Check exactly one has this name
+      ansible.builtin.assert:
+        that: matching_vms | length == 1
+        fail_msg: >-
+          Nothing was deleted: {{ matching_vms | length }} VMs named
+          "{{ resource_name }}" in {{ vcenter_folder }}, expected exactly 1.
+        quiet: true
+      vars: &match
+        matching_vms: >-
+          {{ folder_vms.virtual_machines
+             | selectattr('guest_name', 'equalto', resource_name | string) | list }}
+
+    # By instance UUID, which vCenter keeps unique, so it can only be the VM
+    # found above. (The plain UUID can be shared by clones.)
+    - name: Power the VM off and delete it
+      community.vmware.vmware_guest:
+        port: "{{ vcenter_port | default(443) | int }}"
+        uuid: "{{ matching_vms[0].instance_uuid }}"
+        use_instance_uuid: true
+        state: absent
+        force: true
+      vars: *match
+
+    - name: List the VMs in the folder again
+      community.vmware.vmware_vm_info:
+        port: "{{ vcenter_port | default(443) | int }}"
+        folder: "{{ vcenter_folder }}"
+        vm_type: vm
+        show_cluster: false
+        show_datastore: false
+        show_mac_address: false
+        show_net: false
+        show_resource_pool: false
+      register: folder_vms
+      when: not ansible_check_mode
+
+    - name: Check it is gone
+      ansible.builtin.assert:
+        that: matching_vms | length == 0
+        fail_msg: vCenter accepted the deletion, but "{{ resource_name }}" is still there.
+        success_msg: Deleted "{{ resource_name }}" from {{ vcenter_folder }}.
+      vars: *match
+      when: not ansible_check_mode
