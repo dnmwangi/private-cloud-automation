@@ -1,0 +1,56 @@
+# vmware-create-vm.yml
+#
+# Creates and powers on a VM in vCenter. Launched by VectorSync when a
+# Virtual Machine request is approved.
+#
+# Nothing here is specific to one vCenter — the AWX Job Template supplies it:
+#   Credential:        a "VMware vCenter" credential. AWX passes it as
+#                      VMWARE_HOST / VMWARE_USER / VMWARE_PASSWORD /
+#                      VMWARE_VALIDATE_CERTS, which vmware_guest reads itself.
+#   Variables:         vcenter_datacenter, vcenter_cluster, vcenter_datastore,
+#                      vcenter_folder (and vcenter_port if it isn't 443)
+#   Prompt on launch:  Variables must be ticked, or AWX drops the values
+#                      VectorSync sends (vm_name, vcpu, memory_gb, storage_gb)
+#
+# The VM is blank: no operating system and no network adapter. For a real
+# environment, clone a template and add networks instead.
+
+- name: Create a VM in vCenter
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Check the required variables were supplied
+      ansible.builtin.assert:
+        that:
+          - vm_name | default('') | length > 0
+          - vcpu | default(0) | int > 0
+          - memory_gb | default(0) | int > 0
+          - storage_gb | default(0) | int > 0
+        fail_msg: "vm_name, vcpu, memory_gb and storage_gb are required. Is Prompt on launch ticked for Variables?"
+        quiet: true
+
+    - name: Create the VM and power it on
+      community.vmware.vmware_guest:
+        port: "{{ vcenter_port | default(443) | int }}"
+        datacenter: "{{ vcenter_datacenter }}"
+        cluster: "{{ vcenter_cluster }}"
+        folder: "{{ vcenter_folder }}"
+        name: "{{ vm_name }}"
+        state: poweredon
+        guest_id: "{{ vcenter_guest_id | default('otherLinux64Guest') }}"
+        hardware:
+          num_cpus: "{{ vcpu | int }}"
+          memory_mb: "{{ (memory_gb | int) * 1024 }}"
+        disk:
+          - size_gb: "{{ storage_gb | int }}"
+            datastore: "{{ vcenter_datastore }}"
+      register: created_vm
+
+    - name: Show what was created
+      ansible.builtin.debug:
+        msg: >-
+          {{ vm_name }}: {{ created_vm.instance.hw_processor_count }} vCPU,
+          {{ created_vm.instance.hw_memtotal_mb }} MB memory,
+          {{ created_vm.instance.hw_power_status }}
